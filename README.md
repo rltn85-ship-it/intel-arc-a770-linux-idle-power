@@ -352,3 +352,13 @@ This Linux-native firmware flashing workflow adapts the [HP Z440/Z640/Z840 BIOS 
 **한국어:** HP Z440에서 Windows FPT가 아닌 **Linux flashrom 기반으로 개조 BIOS를 적용**했고, `PCIe MMIO Assignment Mode = 64 Bit` 및 `ReBarState = 14` 설정으로 **Arc A770 16GB 두 장 모두 ReBAR 16GB 활성화**를 확인했습니다. 자세한 절차 및 주의사항은 위 링크를 참조하세요. 펌웨어 기록은 시스템을 벽돌로 만들 수 있으므로 원본 백업과 복구 방법을 먼저 확보하세요.
 
 - [HP Z440 Linux ReBAR: download links, original Windows flashing tools, and safety checklist](docs/hp-z440-linux-rebar-downloads-checklist.md)
+
+
+## Dual Arc A770 LLM inference: llama.cpp tensor parallelism and Strata layer splitting (2026-11-29)
+
+Two follow-up case studies on HP Z440, Ubuntu 26.04.1, i915 and two Arc A770 16 GB cards:
+
+- [Gemma 4 26B: llama.cpp Vulkan and SYCL tensor parallelism](docs/dual-arc-a770-llama-cpp-gemma4-tensor-parallel-2026-11-29.md) — newer Vulkan tensor mode reached 28.72 tok/s (single GPU 36.90, layer split 35.72); experimental SYCL graph and small-reduction patch included. Tensor mode did not beat single GPU.
+- [Strata Qwen3.8 Flash Next IQ2_XS: 28:20 layer split](docs/dual-arc-a770-strata-qwen38-layer-split-2026-11-29.md) — repeated prose 17.5–18.1, code 24.5–24.7 tok/s; 64K configured context passed 742/1,953-token input tests, not full 64K. Includes exact settings, failures and reproduction guidance.
+
+**한국어:** Gemma 4 Vulkan 텐서 병렬 구동 성공 및 SYCL 실험 패치, Strata 28:20 비대칭 레이어 분할 성능 검증을 기록했습니다. 모두 별도 실험으로 진행했으며 기존 운영 설정은 변경하지 않았습니다.
