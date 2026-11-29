@@ -1,0 +1,147 @@
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -11,6 +11,7 @@
+ //
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <array>
+ #include <assert.h>
+ #include <atomic>
+@@ -6689,6 +6690,29 @@
+     return skip;
+ }
+ 
++
++// Isolated TP experiment: opt-in synchronized per-operation wall timing.
++// Timing includes submission and synchronization, not pure device kernel time.
++struct tp_op_profile {
++    std::atomic<uint64_t> count[2][GGML_OP_COUNT]{}, ns[2][GGML_OP_COUNT]{};
++    ~tp_op_profile() {
++        for (int d=0;d<2;d++) for(int i=0;i<GGML_OP_COUNT;i++)
++            if(count[d][i]) fprintf(stderr,"TP_OP device=%d op=%s count=%llu ms=%.3f\n",d,ggml_op_name((ggml_op)i),(unsigned long long)count[d][i].load(),ns[d][i].load()/1e6);
++    }
++};
++static tp_op_profile tp_ops;
++struct tp_op_scope {
++    ggml_backend_sycl_context * ctx;
++    int op;
++    bool enabled;
++    std::chrono::steady_clock::time_point t;
++    tp_op_scope(ggml_backend_sycl_context * c, int o):ctx(c),op(o),enabled(std::getenv("GEMMA_TP_PROFILE_OP")!=nullptr && c->device>=0 && c->device<2) {
++        if(enabled){ctx->stream()->wait(); t=std::chrono::steady_clock::now();}
++    }
++    ~tp_op_scope(){
++        if(enabled){ctx->stream()->wait(); auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t).count();tp_ops.count[ctx->device][op]++;tp_ops.ns[ctx->device][op]+=elapsed;}
++    }
++};
+ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
+@@ -6699,6 +6723,7 @@
+             continue;
+         }
+ 
++        tp_op_scope tp_scope(sycl_ctx, node->op);
+         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
+         if (nodes_to_skip != 0) {
+             i += nodes_to_skip;
+@@ -6903,9 +6928,15 @@
+ 
+ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
+     if (ggml_sycl_info().active_device_count > 1) {
+-        // A sycl_ex::command_graph object can only be created for a single device
+-        GGML_LOG_DEBUG("%s: disabling SYCL graphs due to multiple devices\n", __func__);
+-        return false;
++        if (!std::getenv("GEMMA_TP_PER_DEVICE_GRAPH")) return false;
++        // Only capture single-device subgraphs; never capture host or cross-device buffers.
++        auto local_buft=ggml_backend_sycl_buffer_type(ctx->device);
++        for(int i=0;i<cgraph->n_nodes;i++){
++            auto *n=cgraph->nodes[i];
++            if(ggml_sycl_is_view_or_noop(n)|| !(n->flags & GGML_TENSOR_FLAG_COMPUTE))continue;
++            if(!n->buffer || n->buffer->buft!=local_buft) return false;
++            for(int j=0;j<GGML_MAX_SRC;j++)if(n->src[j] && (!n->src[j]->buffer || n->src[j]->buffer->buft!=local_buft))return false;
++        }
+     }
+ 
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+@@ -7832,6 +7863,43 @@
+     uint8_t * host_out[2] = { nullptr, nullptr };
+     uint8_t * host_in[2]  = { nullptr, nullptr };  // only used by the 4-buffer path (separate SYCL contexts)
+     size_t    host_bytes  = 0;
++    float * cpu_host[2] = { nullptr, nullptr };
++    size_t cpu_bytes = 0;
++    uint64_t ar_count[4] = {}, ar_ns[4] = {}, ar_bytes[4] = {};
++    bool profile = std::getenv("GEMMA_TP_PROFILE_AR") != nullptr;
++    int cpu_limit = [](){const char *p=std::getenv("GEMMA_TP_CPU_SUM");return p ? std::max(0,std::atoi(p)):0;}();
++    struct ar_scope {
++        ggml_backend_sycl_comm_context *c;
++        int bin;
++        size_t bytes;
++        std::chrono::steady_clock::time_point t;
++        ar_scope(ggml_backend_sycl_comm_context *c_, int64_t n, size_t b):c(c_),bin(n<4096?0:n<32768?1:n<262144?2:3),bytes(b) {
++            if(c->profile)t=std::chrono::steady_clock::now();
++        }
++        ~ar_scope(){if(c->profile){c->ar_count[bin]++;c->ar_bytes[bin]+=bytes;c->ar_ns[bin]+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t).count();}}
++    };
++    void cpu_sum(queue_ptr q0,queue_ptr q1,float *a,float *b,int64_t n) {
++        size_t bytes=n*sizeof(float);
++        if(cpu_bytes<bytes) {
++            q0->wait();q1->wait();
++            if(cpu_host[0])sycl::free(cpu_host[0],q0->get_context());
++            if(cpu_host[1])sycl::free(cpu_host[1],q1->get_context());
++            cpu_host[0]=nullptr;cpu_host[1]=nullptr;
++            cpu_host[0]=sycl::malloc_host<float>(n,q0->get_context());
++            cpu_host[1]=sycl::malloc_host<float>(n,q1->get_context());
++            GGML_ASSERT(cpu_host[0] && cpu_host[1]);
++            cpu_bytes=bytes;
++        }
++        auto e0=q0->memcpy(cpu_host[0],a,bytes);
++        auto e1=q1->memcpy(cpu_host[1],b,bytes);
++        e0.wait_and_throw();e1.wait_and_throw();
++        for(int64_t i=0;i<n;i++)cpu_host[0][i]+=cpu_host[1][i];
++        bool same=q0->get_context()==q1->get_context();
++        if(!same)std::memcpy(cpu_host[1],cpu_host[0],bytes);
++        auto f0=q0->memcpy(a,cpu_host[0],bytes);
++        auto f1=q1->memcpy(b,same?cpu_host[0]:cpu_host[1],bytes);
++        f0.wait_and_throw();f1.wait_and_throw();
++    }
+ 
+     // SYCL_ENABLE_DEFAULT_CONTEXTS=1 sets comm_exchange_fast on Linux - PR #30956
+     using exchange_fn_t = void (*)(ggml_backend_sycl_comm_context * comm, queue_ptr q0, queue_ptr q1,
+@@ -7938,6 +8006,7 @@
+                        ? ggml_sycl_comm_exchange_fast
+                        : ggml_sycl_comm_exchange;
+ #endif
++    fprintf(stderr,"TP_PATCH_ACTIVE cpu_limit=%d exchange=%s\n",ctx->cpu_limit,ctx->comm_exchange==ggml_sycl_comm_exchange_fast?"shared":"separate");
+     return ctx;
+ }
+ catch (const sycl::exception &) { return nullptr; }
+@@ -7958,9 +8027,12 @@
+             sctx0->stream()->wait();
+             sctx1->stream()->wait();
+             comm_ctx->free_host();
++            if(comm_ctx->cpu_host[0])sycl::free(comm_ctx->cpu_host[0],sctx0->stream()->get_context());
++            if(comm_ctx->cpu_host[1])sycl::free(comm_ctx->cpu_host[1],sctx1->stream()->get_context());
+         } catch (...) { /* best effort during shutdown */ }
+     }
+ 
++    if(comm_ctx->profile) for(int i=0;i<4;i++) fprintf(stderr,"TP_AR bin=%d count=%llu bytes=%llu host_ms=%.3f\n",i,(unsigned long long)comm_ctx->ar_count[i],(unsigned long long)comm_ctx->ar_bytes[i],comm_ctx->ar_ns[i]/1e6);
+     delete comm_ctx;
+ }
+ 
+@@ -8003,6 +8075,14 @@
+     queue_ptr q0 = ctx0->stream();
+     queue_ptr q1 = ctx1->stream();
+ 
++    ggml_backend_sycl_comm_context::ar_scope profile_scope(comm_ctx,nelem,nbytes);
++    // Exact FP32 host reduction for small activations, avoiding two GPU add kernels.
++    if(tensors[0]->type==GGML_TYPE_F32 && nelem<32768 && nelem<=comm_ctx->cpu_limit) {
++        try { comm_ctx->cpu_sum(q0,q1,(float*)tensors[0]->data,(float*)tensors[1]->data,nelem); }
++        catch(...) { GGML_ABORT("experimental TP host sum failed"); }
++        return true;
++    }
++
+     // Grow per-device byte buffers if needed (4 * nelem bytes each).
+     if (comm_ctx->buf_nelem < nelem) {
+         comm_ctx->buf0->realloc(nelem * 4);
